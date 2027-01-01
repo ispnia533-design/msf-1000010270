@@ -97,6 +97,9 @@ private fun AnimeThroneApp() {
     var chatHistory by remember { mutableStateOf<List<RivalChatMsg>>(emptyList()) }
     var verdict by remember { mutableStateOf<BattleVerdict?>(null) }
     var judging by remember { mutableStateOf(false) }
+    var poolCount by remember { mutableStateOf(AniListRepository.poolSize()) }
+    var twistUsed by remember { mutableStateOf(false) }
+    var serverConfig by remember { mutableStateOf(AnimeServerConfig()) }
 
     fun usedIds(): Set<String> = (p1Team + audTeam + p2Team).map { it.id }.toSet()
 
@@ -119,7 +122,7 @@ private fun AnimeThroneApp() {
 
     fun dealNewDeck() {
         revealedIdx = -1
-        deck = AniListRepository.drawChoices(usedIds(), count = 4, ssrBoost = settings.ssrBoost)
+        deck = AniListRepository.drawChoices(usedIds(), count = 4, ssrBoost = settings.ssrBoost, poolMode = settings.poolMode)
     }
 
     fun resetMatch() {
@@ -130,6 +133,7 @@ private fun AnimeThroneApp() {
         verdict = null
         busyPick = false
         judging = false
+        twistUsed = false
         revealedIdx = -1
         rivalLine = "جولة جديدة! اختر بطاقتك الأولى وأرِني قوتك."
         dealNewDeck()
@@ -144,13 +148,22 @@ private fun AnimeThroneApp() {
             verdict = v
             judging = false
             val won = v.winnerLabel == settings.p1Name
-            saveSettings(
-                settings.copy(
-                    matchesPlayed = settings.matchesPlayed + 1,
-                    wins = settings.wins + if (won) 1 else 0,
-                    gems = settings.gems + if (won) 40 else 15
-                )
+            val updatedSet = settings.copy(
+                matchesPlayed = settings.matchesPlayed + 1,
+                wins = settings.wins + if (won) 1 else 0,
+                gems = settings.gems + if (won) 40 else 15
             )
+            saveSettings(updatedSet)
+            GameStore.appendMatchHistory(ctx, "${v.winnerLabel} فاز (${v.p1Percent}% مقابل ${v.p2Percent}%) · MVP: ${v.mvpName}")
+            if (updatedSet.firebaseProjectId.isNotBlank()) {
+                AnimeCloudBridge.pingPresence(
+                    updatedSet.firebaseProjectId,
+                    GameStore.getDeviceId(ctx),
+                    updatedSet.p1Name,
+                    updatedSet.wins,
+                    updatedSet.matchesPlayed
+                )
+            }
             rivalLine = "انتهت المعركة! الفائز هو ${v.winnerLabel} (${if (won) "+40💎" else "+15💎"})."
         }
     }
@@ -208,9 +221,20 @@ private fun AnimeThroneApp() {
     }
 
     LaunchedEffect(Unit) {
-        AniListRepository.ensurePoolLoaded(pageCount = 2)
+        AniListRepository.ensurePoolLoaded(pageCount = 5)
+        poolCount = AniListRepository.poolSize()
         loadingPool = false
         dealNewDeck()
+        if (settings.firebaseProjectId.isNotBlank()) {
+            AnimeCloudBridge.pingPresence(
+                settings.firebaseProjectId,
+                GameStore.getDeviceId(ctx),
+                settings.p1Name,
+                settings.wins,
+                settings.matchesPlayed
+            )
+            serverConfig = AnimeCloudBridge.fetchConfig(settings.firebaseProjectId)
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(BgObsidian)) {
@@ -287,6 +311,18 @@ private fun AnimeThroneApp() {
                 }
             }
 
+            if (serverConfig.announcement.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ChampagneGold.copy(0.18f))
+                        .border(0.8.dp, ChampagneGold.copy(0.7f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text("📢 ${serverConfig.announcement}", color = ChampagneGold, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
             // Turn Status + Reroll Strip
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -307,7 +343,27 @@ private fun AnimeThroneApp() {
                 ) {
                     Text(if (loadingPool) "جاري تحميل الشخصيات..." else turnLabel, color = turnColor, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (!twistUsed && p1Team.isNotEmpty() && p2Team.isNotEmpty() && !isDraftComplete()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(RubyTeam.copy(0.2f))
+                                .border(0.8.dp, RubyTeam.copy(0.75f), RoundedCornerShape(99.dp))
+                                .clickable {
+                                    val myWeakIdx = p1Team.indices.minByOrNull { p1Team[it].power } ?: return@clickable
+                                    val theirBestIdx = p2Team.indices.maxByOrNull { p2Team[it].power } ?: return@clickable
+                                    val myWeak = p1Team[myWeakIdx]
+                                    val theirBest = p2Team[theirBestIdx]
+                                    p1Team = p1Team.toMutableList().apply { set(myWeakIdx, theirBest) }
+                                    p2Team = p2Team.toMutableList().apply { set(theirBestIdx, myWeak) }
+                                    twistUsed = true
+                                    rivalLine = "يا غشّاش! بدّلت ${theirBest.name} مع ${myWeak.name}!"
+                                    Toast.makeText(ctx, "🔁 تم التبديل: أخذت ${theirBest.name}!", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) { Text("🔁 تبديل", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold) }
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(99.dp))
@@ -349,9 +405,11 @@ private fun AnimeThroneApp() {
                 modifier = Modifier.fillMaxWidth().height(152.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val strongestPower = remember(deck) { deck.maxOfOrNull { it.power } ?: -1 }
                 for (i in 0 until 4) {
                     val ch = deck.getOrNull(i)
                     val isRevealed = (i == revealedIdx) && ch != null
+                    val isBest = settings.xrayPeek && ch != null && ch.power == strongestPower && strongestPower > 0
                     val scaleX by animateFloatAsState(
                         targetValue = if (isRevealed) 1.04f else 1f,
                         animationSpec = tween(260),
@@ -365,7 +423,7 @@ private fun AnimeThroneApp() {
                             .graphicsLayer { this.scaleX = scaleX; this.scaleY = scaleX }
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color(0xFF0A0D14))
-                            .border(1.1.dp, if (isRevealed) ChampagneGold else rim.copy(0.75f), RoundedCornerShape(14.dp))
+                            .border(if (isBest) 2.2.dp else 1.1.dp, if (isRevealed || isBest) ChampagneGold else rim.copy(0.75f), RoundedCornerShape(14.dp))
                             .clickable(enabled = ch != null && !busyPick && !isDraftComplete()) { pickCard(i) },
                         contentAlignment = Alignment.Center
                     ) {
@@ -387,7 +445,7 @@ private fun AnimeThroneApp() {
                                         .padding(4.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    Text("👁 ${ch.name}", color = ChampagneGold, fontSize = 8.5.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${if (isBest) "👑 " else "👁 "}${ch.name}", color = if (isBest) Color(0xFFFFE082) else ChampagneGold, fontSize = 8.5.sp, fontWeight = FontWeight.Black, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text("${ch.rarity.label} · ${ch.power}", color = EmeraldWin, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                                 }
                             }
@@ -486,13 +544,22 @@ private fun AnimeThroneApp() {
     if (showOwnerRoom) {
         OwnerRoomDialog(
             current = settings,
+            poolCount = poolCount,
+            onRefreshPool = {
+                val n = AniListRepository.refreshRandomPool(pageCount = 5)
+                poolCount = n
+                dealNewDeck()
+                n
+            },
             onUpdate = { updated ->
                 val resetNeeded = updated.slotsPerTeam != settings.slotsPerTeam || updated.audienceEnabled != settings.audienceEnabled
                 saveSettings(updated)
-                if (resetNeeded) resetMatch()
+                if (resetNeeded) resetMatch() else dealNewDeck()
             },
+            onServerConfigChanged = { serverConfig = it },
             onResetMatchHistory = {
                 saveSettings(settings.copy(wins = 0, matchesPlayed = 0))
+                GameStore.clearMatchHistory(ctx)
                 Toast.makeText(ctx, "تم تصفير سجل المباريات ✅", Toast.LENGTH_SHORT).show()
             },
             onDismiss = { showOwnerRoom = false }
@@ -603,8 +670,9 @@ private fun TeamPanel(
                 }
             }
         }
+        val capBonus = if (team.isNotEmpty()) (team.maxOf { it.power } * 0.5).toInt() else 0
         Text(
-            "⚡ ${team.sumOf { it.power }}",
+            "⚡ ${team.sumOf { it.power } + capBonus}",
             color = accent,
             fontSize = 9.5.sp,
             fontWeight = FontWeight.ExtraBold,

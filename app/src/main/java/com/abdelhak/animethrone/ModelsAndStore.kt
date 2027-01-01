@@ -1,6 +1,8 @@
 package com.abdelhak.animethrone
 
 import android.content.Context
+import org.json.JSONArray
+import java.util.UUID
 
 enum class TeamSide { PLAYER_1, AUDIENCE, PLAYER_2 }
 
@@ -49,9 +51,12 @@ data class GameSettings(
     val xrayPeek: Boolean = false,
     val unlimitedRerolls: Boolean = false,
     val ssrBoost: Boolean = false,
+    val captainBoost: Boolean = true,
     val ownerBonusPercent: Int = 0,
+    val poolMode: String = "الكل",
+    val firebaseProjectId: String = "",
     val geminiApiKey: String = "",
-    val geminiModel: String = "gemini-2.5-flash",
+    val geminiModel: String = "gemini-4-hydrogen",
     val wins: Int = 0,
     val matchesPlayed: Int = 0
 )
@@ -59,11 +64,45 @@ data class GameSettings(
 object GameStore {
     const val OWNER_PASSWORD = "Pazoka45"
     private const val PREF = "anime_throne_prefs_v1"
+    private const val KEY_HIST = "match_history_json"
+    private const val KEY_DEV_ID = "device_uid"
 
     private fun sp(ctx: Context) = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
+    fun getDeviceId(ctx: Context): String {
+        val p = sp(ctx)
+        val cur = p.getString(KEY_DEV_ID, "") ?: ""
+        if (cur.isNotBlank()) return cur
+        val fresh = "at_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        p.edit().putString(KEY_DEV_ID, fresh).apply()
+        return fresh
+    }
+
+    fun getMatchHistory(ctx: Context): List<String> {
+        val raw = sp(ctx).getString(KEY_HIST, "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList { for (i in 0 until arr.length()) add(arr.getString(i)) }
+        }.getOrDefault(emptyList())
+    }
+
+    fun appendMatchHistory(ctx: Context, entry: String) {
+        val updated = (listOf(entry.trim()) + getMatchHistory(ctx)).take(10)
+        val arr = JSONArray()
+        updated.forEach { arr.put(it) }
+        sp(ctx).edit().putString(KEY_HIST, arr.toString()).apply()
+    }
+
+    fun clearMatchHistory(ctx: Context) {
+        sp(ctx).edit().remove(KEY_HIST).apply()
+    }
+
     fun load(ctx: Context): GameSettings {
         val p = sp(ctx)
+        val savedModel = (p.getString("gemini_model", "gemini-4-hydrogen") ?: "gemini-4-hydrogen").let {
+            if (it == "gemini-2.5-flash" || it == "gemini-2.0-flash" || it.isBlank()) "gemini-4-hydrogen" else it
+        }
         return GameSettings(
             p1Name = p.getString("p1", "حمودة") ?: "حمودة",
             p2Name = p.getString("p2", "عماد (AI)") ?: "عماد (AI)",
@@ -76,9 +115,12 @@ object GameStore {
             xrayPeek = p.getBoolean("xray", false),
             unlimitedRerolls = p.getBoolean("unlim_reroll", false),
             ssrBoost = p.getBoolean("ssr_boost", false),
+            captainBoost = p.getBoolean("captain_boost", true),
             ownerBonusPercent = p.getInt("owner_bonus", 0),
+            poolMode = p.getString("pool_mode", "الكل") ?: "الكل",
+            firebaseProjectId = p.getString("fb_project_id", "") ?: "",
             geminiApiKey = p.getString("gemini_key", "") ?: "",
-            geminiModel = p.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash",
+            geminiModel = savedModel,
             wins = p.getInt("wins", 0),
             matchesPlayed = p.getInt("matches", 0)
         )
@@ -97,9 +139,12 @@ object GameStore {
             .putBoolean("xray", s.xrayPeek)
             .putBoolean("unlim_reroll", s.unlimitedRerolls)
             .putBoolean("ssr_boost", s.ssrBoost)
+            .putBoolean("captain_boost", s.captainBoost)
             .putInt("owner_bonus", s.ownerBonusPercent.coerceIn(0, 40))
+            .putString("pool_mode", s.poolMode)
+            .putString("fb_project_id", s.firebaseProjectId.trim())
             .putString("gemini_key", s.geminiApiKey.trim())
-            .putString("gemini_model", s.geminiModel.trim().ifBlank { "gemini-2.5-flash" })
+            .putString("gemini_model", s.geminiModel.trim().ifBlank { "gemini-4-hydrogen" })
             .putInt("wins", s.wins)
             .putInt("matches", s.matchesPlayed)
             .apply()

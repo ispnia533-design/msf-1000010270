@@ -8,46 +8,79 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object GeminiRivalEngine {
-    suspend fun callGemini(apiKey: String, model: String, prompt: String): Result<String> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext Result.failure(IllegalStateException("لا يوجد مفتاح Gemini"))
-        val cleanModel = model.trim().ifBlank { "gemini-2.5-flash" }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=${apiKey.trim()}"
-        val body = JSONObject().put(
-            "contents", JSONArray().put(
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
-            )
-        ).toString()
+    val SUPPORTED_MODELS = listOf(
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash"
+    )
 
-        var conn: HttpURLConnection? = null
-        return@withContext try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 9000
-                readTimeout = 16000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
-            val code = conn.responseCode
-            val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (code !in 200..299) return@withContext Result.failure(RuntimeException("HTTP $code"))
-            val text = JSONObject(raw)
-                .optJSONArray("candidates")
-                ?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-                ?.optJSONObject(0)
-                ?.optString("text", "")
-                .orEmpty()
-                .replace(Regex("[*#`]+"), "")
-                .trim()
-            if (text.isBlank()) Result.failure(RuntimeException("رد فارغ")) else Result.success(text)
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            runCatching { conn?.disconnect() }
+    suspend fun callGemini(apiKey: String, model: String, prompt: String): Result<String> = withContext(Dispatchers.IO) {
+        val key = apiKey.trim()
+        if (key.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("أدخل مفتاح Gemini API أولاً"))
         }
+        val orderedModels = buildList {
+            val chosen = model.trim().ifBlank { "gemini-4-hydrogen" }
+            add(chosen)
+            SUPPORTED_MODELS.forEach { if (it != chosen) add(it) }
+        }
+        var lastError = "تعذّر الاتصال بخادم Gemini"
+
+        for (mdl in orderedModels) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$mdl:generateContent?key=$key"
+            val body = JSONObject().put(
+                "contents", JSONArray().put(
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                )
+            ).toString()
+
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 9000
+                    readTimeout = 16000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                }
+                val code = conn.responseCode
+                val raw = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (code in 200..299) {
+                    val text = JSONObject(raw)
+                        .optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text", "")
+                        .orEmpty()
+                        .replace(Regex("[*#`]+"), "")
+                        .trim()
+                    if (text.isNotBlank()) return@withContext Result.success(text)
+                    lastError = "رد فارغ من $mdl"
+                } else {
+                    val msg = runCatching {
+                        JSONObject(raw).optJSONObject("error")?.optString("message", "").orEmpty()
+                    }.getOrDefault("")
+                    lastError = when (code) {
+                        400 -> "HTTP 400: مفتاح غير صالح أو طلب مرفوض"
+                        403 -> "HTTP 403: المفتاح ممنوع أو بدون صلاحية"
+                        404 -> "HTTP 404: النموذج $mdl غير متاح"
+                        429 -> "HTTP 429: تم تجاوز حد الاستخدام المؤقت"
+                        else -> "HTTP $code ${msg.take(40)}"
+                    }
+                    // If model not found (404), auto-try next model!
+                    if (code != 404) break
+                }
+            } catch (e: Exception) {
+                lastError = "خطأ شبكة: ${e.javaClass.simpleName}"
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+        return@withContext Result.failure(RuntimeException(lastError))
     }
 
     suspend fun rivalReaction(
@@ -77,8 +110,16 @@ object GeminiRivalEngine {
             رد عليه بالعربية بأسلوب ممتع وتنافسي (سطر أو سطرين كحد أقصى).
         """.trimIndent()
         return callGemini(settings.geminiApiKey, settings.geminiModel, prompt).getOrElse {
-            "التحدي مستمر! أضف مفتاح Gemini في غرفة المالك لتفعيل الحوار الكامل، لكن تذكّر أن فريقي جاهز للمواجهة!"
+            "أضف مفتاح Gemini صالح في غرفة المالك لتفعيل الحوار الكامل! (${it.message})"
         }
+    }
+
+    private fun teamTotalPower(team: List<AnimeCharacter>, captainBoost: Boolean): Int {
+        if (team.isEmpty()) return 0
+        val base = team.sumOf { it.power }
+        if (!captainBoost) return base
+        val captainExtra = (team.maxOf { it.power } * 0.5).toInt()
+        return base + captainExtra
     }
 
     suspend fun judgeBattle(
@@ -87,9 +128,9 @@ object GeminiRivalEngine {
         p2Team: List<AnimeCharacter>,
         audTeam: List<AnimeCharacter>
     ): BattleVerdict {
-        val p1Base = p1Team.sumOf { it.power }.coerceAtLeast(1) + (settings.ownerBonusPercent * 4)
-        val p2Base = p2Team.sumOf { it.power }.coerceAtLeast(1)
-        val audBase = if (settings.audienceEnabled && audTeam.isNotEmpty()) audTeam.sumOf { it.power } else 0
+        val p1Base = teamTotalPower(p1Team, settings.captainBoost).coerceAtLeast(1) + (settings.ownerBonusPercent * 4)
+        val p2Base = teamTotalPower(p2Team, settings.captainBoost).coerceAtLeast(1)
+        val audBase = if (settings.audienceEnabled && audTeam.isNotEmpty()) teamTotalPower(audTeam, settings.captainBoost) else 0
         val total = (p1Base + p2Base + audBase).coerceAtLeast(1)
         val p1Pct = ((p1Base * 100.0) / total).toInt().coerceIn(5, 95)
         val audPct = if (audBase > 0) ((audBase * 100.0) / total).toInt().coerceIn(5, 90) else 0
@@ -115,7 +156,7 @@ object GeminiRivalEngine {
 
         val aiRes = callGemini(settings.geminiApiKey, settings.geminiModel, prompt)
         val summary = aiRes.getOrElse {
-            "معركة نارية! تفوّق فريق $winnerLabel بفضل توازن القوة والمهارات الفردية، وكان النجم الأبرز في الساحة هو $mvp. جرب إعادة الجولة لخطة أقوى!"
+            "معركة نارية! تفوّق فريق $winnerLabel بفضل توازن القوة والمهارات الفردية، وكان النجم الأبرز في الساحة هو $mvp."
         }
         return BattleVerdict(winnerLabel, p1Pct, p2Pct, audPct, mvp, summary, aiRes.isSuccess)
     }

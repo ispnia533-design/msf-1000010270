@@ -15,9 +15,9 @@ object AniListRepository {
     private val pool = mutableListOf<AnimeCharacter>()
 
     private fun rarityFromFavs(favs: Int): Rarity = when {
-        favs >= 22000 -> Rarity.LEGENDARY
-        favs >= 9000 -> Rarity.EPIC
-        favs >= 3500 -> Rarity.RARE
+        favs >= 18000 -> Rarity.LEGENDARY
+        favs >= 6500 -> Rarity.EPIC
+        favs >= 2200 -> Rarity.RARE
         else -> Rarity.COMMON
     }
 
@@ -60,13 +60,20 @@ object AniListRepository {
         AnimeCharacter("off_30", "Jiraiya", "Naruto", "", 20500, Rarity.EPIC, 91)
     )
 
-    suspend fun ensurePoolLoaded(pageCount: Int = 2): List<AnimeCharacter> = withContext(Dispatchers.IO) {
-        if (pool.size >= 40) return@withContext pool.toList()
+    fun poolSize(): Int = synchronized(pool) { pool.size.coerceAtLeast(offlineFallback.size) }
+
+    suspend fun refreshRandomPool(pageCount: Int = 5): Int = withContext(Dispatchers.IO) {
         val fetched = mutableListOf<AnimeCharacter>()
-        val pages = listOf(1, 2, Random.nextInt(3, 8)).take(pageCount.coerceIn(1, 3))
+        val pages = buildSet {
+            add(1)
+            add(Random.nextInt(2, 6))
+            while (size < pageCount.coerceIn(3, 6)) {
+                add(Random.nextInt(2, 26))
+            }
+        }
         for (pg in pages) {
             val query = """
-                {"query":"query { Page(page: $pg, perPage: 35) { characters(sort: FAVOURITES_DESC) { id name { full } favourites image { large } media(perPage: 1, sort: POPULARITY_DESC) { nodes { title { romaji } } } } } }"}
+                {"query":"query { Page(page: $pg, perPage: 45) { characters(sort: FAVOURITES_DESC) { id name { full } favourites image { large } media(perPage: 1, sort: POPULARITY_DESC) { nodes { title { romaji } } } } } }"}
             """.trimIndent()
             var conn: HttpURLConnection? = null
             try {
@@ -77,7 +84,7 @@ object AniListRepository {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")
                     setRequestProperty("Accept", "application/json")
-                    setRequestProperty("User-Agent", "AnimeThrone/1.0")
+                    setRequestProperty("User-Agent", "AnimeThrone/1.1")
                     outputStream.use { it.write(query.toByteArray(Charsets.UTF_8)) }
                 }
                 if (conn.responseCode in 200..299) {
@@ -111,31 +118,60 @@ object AniListRepository {
         }
         synchronized(pool) {
             if (fetched.isNotEmpty()) {
+                val combined = (pool + fetched)
+                    .distinctBy { it.id }
+                    .distinctBy { it.name.trim().lowercase() }
+                    .takeLast(600)
                 pool.clear()
-                pool.addAll(fetched.distinctBy { it.id })
+                pool.addAll(combined)
             } else if (pool.isEmpty()) {
                 pool.addAll(offlineFallback)
             } else {
                 Unit
             }
+            pool.size
         }
-        return@withContext pool.toList()
     }
 
-    fun drawChoices(excludeIds: Set<String>, count: Int = 4, ssrBoost: Boolean = false): List<AnimeCharacter> {
-        val base = synchronized(pool) {
+    suspend fun ensurePoolLoaded(pageCount: Int = 5): List<AnimeCharacter> {
+        if (synchronized(pool) { pool.size < 80 }) {
+            refreshRandomPool(pageCount)
+        }
+        return synchronized(pool) { if (pool.isEmpty()) offlineFallback else pool.toList() }
+    }
+
+    /** Draws strictly UNIQUE characters (no duplicate names or IDs in the same hand!) */
+    fun drawChoices(
+        excludeIds: Set<String>,
+        count: Int = 4,
+        ssrBoost: Boolean = false,
+        poolMode: String = "الكل"
+    ): List<AnimeCharacter> {
+        val raw = synchronized(pool) {
             if (pool.isEmpty()) offlineFallback else pool.toList()
         }.filterNot { it.id in excludeIds }
+            .distinctBy { it.id }
+            .distinctBy { it.name.trim().lowercase() }
 
-        val source = if (base.size >= count) base else offlineFallback
+        val filtered = when (poolMode) {
+            "الأساطير فقط" -> raw.filter { it.rarity == Rarity.LEGENDARY || it.rarity == Rarity.EPIC }
+            "مفاجئ" -> raw.filter { it.rarity == Rarity.RARE || it.rarity == Rarity.COMMON || it.rarity == Rarity.EPIC }
+            else -> raw
+        }
+        val source = (if (filtered.size >= count) filtered else if (raw.size >= count) raw else offlineFallback)
+            .distinctBy { it.name.trim().lowercase() }
+
         val picked = source.shuffled().take(count).toMutableList()
-        if (ssrBoost) {
-            val legs = source.filter { it.rarity == Rarity.LEGENDARY }.shuffled()
-            if (legs.isNotEmpty() && picked.isNotEmpty()) {
-                picked[0] = legs.first()
+        if (ssrBoost && picked.isNotEmpty()) {
+            val usedNames = picked.map { it.name.trim().lowercase() }.toSet()
+            val candidateLeg = source.filter {
+                it.rarity == Rarity.LEGENDARY && it.name.trim().lowercase() !in usedNames
+            }.shuffled().firstOrNull()
+            if (candidateLeg != null) {
+                picked[0] = candidateLeg
             }
         }
-        return picked.shuffled()
+        return picked.distinctBy { it.name.trim().lowercase() }.shuffled()
     }
 
     suspend fun loadBitmap(url: String): Bitmap? = withContext(Dispatchers.IO) {
@@ -147,7 +183,7 @@ object AniListRepository {
                 connectTimeout = 6000
                 readTimeout = 8000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "AnimeThrone/1.0")
+                setRequestProperty("User-Agent", "AnimeThrone/1.1")
             }
             if (conn.responseCode in 200..299) {
                 val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
