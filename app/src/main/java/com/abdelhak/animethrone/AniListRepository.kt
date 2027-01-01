@@ -115,6 +115,8 @@ object AniListRepository {
                 pool.addAll(fetched.distinctBy { it.id })
             } else if (pool.isEmpty()) {
                 pool.addAll(offlineFallback)
+            } else {
+                Unit
             }
         }
         return@withContext pool.toList()
