@@ -1,0 +1,161 @@
+package com.abdelhak.animethrone
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
+
+object AniListRepository {
+    private val bitmapCache = ConcurrentHashMap<String, Bitmap>()
+    private val pool = mutableListOf<AnimeCharacter>()
+
+    private fun rarityFromFavs(favs: Int): Rarity = when {
+        favs >= 22000 -> Rarity.LEGENDARY
+        favs >= 9000 -> Rarity.EPIC
+        favs >= 3500 -> Rarity.RARE
+        else -> Rarity.COMMON
+    }
+
+    private fun powerFromFavs(favs: Int): Int {
+        val r = rarityFromFavs(favs)
+        val bonus = ((favs % 3000) / 300).coerceIn(0, 9)
+        return (r.basePower + bonus).coerceIn(60, 100)
+    }
+
+    val offlineFallback: List<AnimeCharacter> = listOf(
+        AnimeCharacter("off_1", "Goku", "Dragon Ball", "", 48000, Rarity.LEGENDARY, 99),
+        AnimeCharacter("off_2", "Naruto Uzumaki", "Naruto", "", 46000, Rarity.LEGENDARY, 98),
+        AnimeCharacter("off_3", "Monkey D. Luffy", "One Piece", "", 55000, Rarity.LEGENDARY, 99),
+        AnimeCharacter("off_4", "Satoru Gojo", "Jujutsu Kaisen", "", 44000, Rarity.LEGENDARY, 98),
+        AnimeCharacter("off_5", "Levi Ackerman", "Attack on Titan", "", 52000, Rarity.LEGENDARY, 97),
+        AnimeCharacter("off_6", "Roronoa Zoro", "One Piece", "", 41000, Rarity.LEGENDARY, 96),
+        AnimeCharacter("off_7", "Sasuke Uchiha", "Naruto", "", 36000, Rarity.LEGENDARY, 95),
+        AnimeCharacter("off_8", "Itachi Uchiha", "Naruto", "", 43000, Rarity.LEGENDARY, 97),
+        AnimeCharacter("off_9", "Ichigo Kurosaki", "Bleach", "", 31000, Rarity.LEGENDARY, 95),
+        AnimeCharacter("off_10", "Eren Yeager", "Attack on Titan", "", 38000, Rarity.LEGENDARY, 96),
+        AnimeCharacter("off_11", "Saitama", "One Punch Man", "", 35000, Rarity.LEGENDARY, 99),
+        AnimeCharacter("off_12", "Killua Zoldyck", "Hunter x Hunter", "", 42000, Rarity.LEGENDARY, 95),
+        AnimeCharacter("off_13", "Vegeta", "Dragon Ball", "", 29000, Rarity.LEGENDARY, 96),
+        AnimeCharacter("off_14", "Madara Uchiha", "Naruto", "", 24000, Rarity.LEGENDARY, 97),
+        AnimeCharacter("off_15", "Sung Jin-Woo", "Solo Leveling", "", 32000, Rarity.LEGENDARY, 97),
+        AnimeCharacter("off_16", "Asta", "Black Clover", "", 18000, Rarity.EPIC, 89),
+        AnimeCharacter("off_17", "Yami Sukehiro", "Black Clover", "", 19000, Rarity.EPIC, 90),
+        AnimeCharacter("off_18", "Tanjiro Kamado", "Demon Slayer", "", 21000, Rarity.EPIC, 88),
+        AnimeCharacter("off_19", "Ryomen Sukuna", "Jujutsu Kaisen", "", 25000, Rarity.LEGENDARY, 97),
+        AnimeCharacter("off_20", "Trafalgar Law", "One Piece", "", 23000, Rarity.LEGENDARY, 93),
+        AnimeCharacter("off_21", "Shanks", "One Piece", "", 22000, Rarity.LEGENDARY, 96),
+        AnimeCharacter("off_22", "Kakashi Hatake", "Naruto", "", 34000, Rarity.LEGENDARY, 93),
+        AnimeCharacter("off_23", "Erwin Smith", "Attack on Titan", "", 16000, Rarity.EPIC, 89),
+        AnimeCharacter("off_24", "Mikasa Ackerman", "Attack on Titan", "", 26000, Rarity.LEGENDARY, 92),
+        AnimeCharacter("off_25", "Yuta Okkotsu", "Jujutsu Kaisen", "", 17000, Rarity.EPIC, 92),
+        AnimeCharacter("off_26", "Todoroki Shoto", "My Hero Academia", "", 18500, Rarity.EPIC, 88),
+        AnimeCharacter("off_27", "Izuku Midoriya", "My Hero Academia", "", 19500, Rarity.EPIC, 89),
+        AnimeCharacter("off_28", "Gon Freecss", "Hunter x Hunter", "", 21500, Rarity.EPIC, 91),
+        AnimeCharacter("off_29", "Hisoka Morow", "Hunter x Hunter", "", 24500, Rarity.LEGENDARY, 92),
+        AnimeCharacter("off_30", "Jiraiya", "Naruto", "", 20500, Rarity.EPIC, 91)
+    )
+
+    suspend fun ensurePoolLoaded(pageCount: Int = 2): List<AnimeCharacter> = withContext(Dispatchers.IO) {
+        if (pool.size >= 40) return@withContext pool.toList()
+        val fetched = mutableListOf<AnimeCharacter>()
+        val pages = listOf(1, 2, Random.nextInt(3, 8)).take(pageCount.coerceIn(1, 3))
+        for (pg in pages) {
+            val query = """
+                {"query":"query { Page(page: $pg, perPage: 35) { characters(sort: FAVOURITES_DESC) { id name { full } favourites image { large } media(perPage: 1, sort: POPULARITY_DESC) { nodes { title { romaji } } } } } }"}
+            """.trimIndent()
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL("https://graphql.anilist.co").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 7000
+                    readTimeout = 9000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("User-Agent", "AnimeThrone/1.0")
+                    outputStream.use { it.write(query.toByteArray(Charsets.UTF_8)) }
+                }
+                if (conn.responseCode in 200..299) {
+                    val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val chars = JSONObject(raw)
+                        .optJSONObject("data")
+                        ?.optJSONObject("Page")
+                        ?.optJSONArray("characters")
+                    if (chars != null) {
+                        for (i in 0 until chars.length()) {
+                            val o = chars.getJSONObject(i)
+                            val id = o.optInt("id", i).toString()
+                            val name = o.optJSONObject("name")?.optString("full", "").orEmpty().trim()
+                            val favs = o.optInt("favourites", 0)
+                            val img = o.optJSONObject("image")?.optString("large", "").orEmpty()
+                            val mediaNodes = o.optJSONObject("media")?.optJSONArray("nodes")
+                            val anime = if (mediaNodes != null && mediaNodes.length() > 0) {
+                                mediaNodes.getJSONObject(0).optJSONObject("title")?.optString("romaji", "Anime") ?: "Anime"
+                            } else "Anime"
+                            if (name.isNotBlank()) {
+                                val r = rarityFromFavs(favs)
+                                fetched.add(AnimeCharacter("al_$id", name, anime, img, favs, r, powerFromFavs(favs)))
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+        synchronized(pool) {
+            if (fetched.isNotEmpty()) {
+                pool.clear()
+                pool.addAll(fetched.distinctBy { it.id })
+            } else if (pool.isEmpty()) {
+                pool.addAll(offlineFallback)
+            }
+        }
+        return@withContext pool.toList()
+    }
+
+    fun drawChoices(excludeIds: Set<String>, count: Int = 4, ssrBoost: Boolean = false): List<AnimeCharacter> {
+        val base = synchronized(pool) {
+            if (pool.isEmpty()) offlineFallback else pool.toList()
+        }.filterNot { it.id in excludeIds }
+
+        val source = if (base.size >= count) base else offlineFallback
+        val picked = source.shuffled().take(count).toMutableList()
+        if (ssrBoost) {
+            val legs = source.filter { it.rarity == Rarity.LEGENDARY }.shuffled()
+            if (legs.isNotEmpty() && picked.isNotEmpty()) {
+                picked[0] = legs.first()
+            }
+        }
+        return picked.shuffled()
+    }
+
+    suspend fun loadBitmap(url: String): Bitmap? = withContext(Dispatchers.IO) {
+        if (url.isBlank()) return@withContext null
+        bitmapCache[url]?.let { return@withContext it }
+        var conn: HttpURLConnection? = null
+        return@withContext try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 8000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "AnimeThrone/1.0")
+            }
+            if (conn.responseCode in 200..299) {
+                val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                if (bmp != null) bitmapCache[url] = bmp
+                bmp
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+}
