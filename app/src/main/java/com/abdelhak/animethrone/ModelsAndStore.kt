@@ -57,6 +57,7 @@ data class GameSettings(
     val firebaseProjectId: String = "",
     val geminiApiKey: String = "",
     val geminiModel: String = "gemini-4-hydrogen",
+    val difficulty: Int = 1,
     val wins: Int = 0,
     val matchesPlayed: Int = 0
 )
@@ -121,6 +122,7 @@ object GameStore {
             firebaseProjectId = p.getString("fb_project_id", "") ?: "",
             geminiApiKey = p.getString("gemini_key", "") ?: "",
             geminiModel = savedModel,
+            difficulty = p.getInt("difficulty", 1),
             wins = p.getInt("wins", 0),
             matchesPlayed = p.getInt("matches", 0)
         )
@@ -145,8 +147,17 @@ object GameStore {
             .putString("fb_project_id", s.firebaseProjectId.trim())
             .putString("gemini_key", s.geminiApiKey.trim())
             .putString("gemini_model", s.geminiModel.trim().ifBlank { "gemini-4-hydrogen" })
+            .putInt("difficulty", s.difficulty)
             .putInt("wins", s.wins)
             .putInt("matches", s.matchesPlayed)
             .apply()
     }
+}
+
+/** قوة الفريق: البطاقات + بونص القائد + تآزر (+5 لكل بطاقة إضافية من نفس الأنمي) */
+fun teamScore(team: List<AnimeCharacter>, captainBoost: Boolean): Int {
+    if (team.isEmpty()) return 0
+    val captain = if (captainBoost) (team.maxOf { it.power } * 0.5).toInt() else 0
+    val synergy = team.groupBy { it.animeTitle }.values.sumOf { (it.size - 1) * 5 }
+    return team.sumOf { it.power } + captain + synergy
 }

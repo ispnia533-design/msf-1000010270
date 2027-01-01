@@ -1,4 +1,4 @@
-name: Build Detective DZ APK
+name: Build Anime Throne APK
 
 on:
   push:
@@ -32,5 +32,5 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: detective-dz-release-apk
+          name: anime-throne-release-apk
           path: app/build/outputs/apk/release/*.apk

@@ -5,6 +5,9 @@ import android.graphics.BitmapFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import java.util.Collections
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -60,10 +63,70 @@ object AniListRepository {
         AnimeCharacter("off_30", "Jiraiya", "Naruto", "", 20500, Rarity.EPIC, 91)
     )
 
+    @Volatile private var animePool: List<AnimeCharacter> = emptyList()
+
+    fun useRandom() { animePool = emptyList() }
+
+    /** يحمّل شخصيات أنمي واحد. يرجع عددها، أو 0 إذا فشل */
+    suspend fun useAnime(query: String): Int = withContext(Dispatchers.IO) {
+        if (query.none { it in '\u0600'..'\u06FF' }) return@withContext loadAnime(query)
+        for (title in englishTitles(query)) {
+            val n = loadAnime(title)
+            if (n > 0) return@withContext n
+        }
+        0
+    }
+
+    /** يحوّل الاسم العربي إلى أسماء إنجليزية عبر ويكي بيانات (مجاني وبدون مفتاح) */
+    private fun englishTitles(arabic: String): List<String> = runCatching {
+        fun get(url: String): JSONObject {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.connectTimeout = 7000
+            c.readTimeout = 9000
+            c.setRequestProperty("User-Agent", "AnimeThrone/1.2")
+            return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+        }
+        val api = "https://www.wikidata.org/w/api.php?format=json"
+        val text = java.net.URLEncoder.encode(arabic.trim(), "UTF-8")
+        val found = get("$api&action=wbsearchentities&language=ar&type=item&limit=5&search=$text").getJSONArray("search")
+        val ids = (0 until found.length()).map { found.getJSONObject(it).getString("id") }
+        val items = get("$api&action=wbgetentities&props=labels&languages=en&ids=${ids.joinToString("%7C")}").getJSONObject("entities")
+        ids.mapNotNull { items.getJSONObject(it).optJSONObject("labels")?.optJSONObject("en")?.optString("value") }.distinct()
+    }.getOrDefault(emptyList())
+
+    private suspend fun loadAnime(title: String): Int = withContext(Dispatchers.IO) {
+        val list = (1..2).map { pg -> async { fetchAnimePage(title, pg) } }.awaitAll()
+            .flatten().distinctBy { it.name.lowercase() }
+        if (list.size >= 12) { animePool = list; list.size } else 0
+    }
+
+    private fun fetchAnimePage(title: String, page: Int): List<AnimeCharacter> = runCatching {
+        val q = "query(\$s:String,\$p:Int){Media(search:\$s,type:ANIME,sort:POPULARITY_DESC){title{romaji} characters(sort:FAVOURITES_DESC,page:\$p,perPage:25){nodes{id name{full} favourites image{large}}}}}"
+        val body = JSONObject().put("query", q)
+            .put("variables", JSONObject().put("s", title).put("p", page)).toString()
+        val conn = URL("https://graphql.anilist.co").openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 7000
+        conn.readTimeout = 9000
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.outputStream.use { it.write(body.toByteArray()) }
+        val media = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            .getJSONObject("data").getJSONObject("Media")
+        val anime = media.getJSONObject("title").optString("romaji", title)
+        val nodes = media.getJSONObject("characters").getJSONArray("nodes")
+        (0 until nodes.length()).map { i ->
+            val o = nodes.getJSONObject(i)
+            val favs = o.optInt("favourites")
+            AnimeCharacter("al_${o.getInt("id")}", o.getJSONObject("name").getString("full"), anime,
+                o.optJSONObject("image")?.optString("large").orEmpty(), favs, rarityFromFavs(favs), powerFromFavs(favs))
+        }
+    }.getOrDefault(emptyList())
+
     fun poolSize(): Int = synchronized(pool) { pool.size.coerceAtLeast(offlineFallback.size) }
 
     suspend fun refreshRandomPool(pageCount: Int = 5): Int = withContext(Dispatchers.IO) {
-        val fetched = mutableListOf<AnimeCharacter>()
+        val fetched = Collections.synchronizedList(mutableListOf<AnimeCharacter>())
         val pages = buildSet {
             add(1)
             add(Random.nextInt(2, 6))
@@ -71,7 +134,7 @@ object AniListRepository {
                 add(Random.nextInt(2, 26))
             }
         }
-        for (pg in pages) {
+        pages.map { pg -> async {
             val query = """
                 {"query":"query { Page(page: $pg, perPage: 45) { characters(sort: FAVOURITES_DESC) { id name { full } favourites image { large } media(perPage: 1, sort: POPULARITY_DESC) { nodes { title { romaji } } } } } }"}
             """.trimIndent()
@@ -115,7 +178,7 @@ object AniListRepository {
             } finally {
                 runCatching { conn?.disconnect() }
             }
-        }
+        } }.awaitAll()
         synchronized(pool) {
             if (fetched.isNotEmpty()) {
                 val combined = (pool + fetched)
@@ -147,6 +210,8 @@ object AniListRepository {
         ssrBoost: Boolean = false,
         poolMode: String = "الكل"
     ): List<AnimeCharacter> {
+        val chosen = animePool
+        if (chosen.isNotEmpty()) return chosen.filterNot { it.id in excludeIds }.shuffled().take(count)
         val raw = synchronized(pool) {
             if (pool.isEmpty()) offlineFallback else pool.toList()
         }.filterNot { it.id in excludeIds }

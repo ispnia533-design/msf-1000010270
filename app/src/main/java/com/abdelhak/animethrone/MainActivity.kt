@@ -100,6 +100,11 @@ private fun AnimeThroneApp() {
     var poolCount by remember { mutableStateOf(AniListRepository.poolSize()) }
     var twistUsed by remember { mutableStateOf(false) }
     var serverConfig by remember { mutableStateOf(AnimeServerConfig()) }
+    var showAnimeDialog by remember { mutableStateOf(true) }
+    var animeLabel by remember { mutableStateOf("عشوائي") }
+    var loadingAnime by remember { mutableStateOf(false) }
+    var matchId by remember { mutableStateOf(0) }
+    var rewarded by remember { mutableStateOf(false) }
 
     fun usedIds(): Set<String> = (p1Team + audTeam + p2Team).map { it.id }.toSet()
 
@@ -123,9 +128,12 @@ private fun AnimeThroneApp() {
     fun dealNewDeck() {
         revealedIdx = -1
         deck = AniListRepository.drawChoices(usedIds(), count = 4, ssrBoost = settings.ssrBoost, poolMode = settings.poolMode)
+        deck.forEach { c -> scope.launch { AniListRepository.loadBitmap(c.imageUrl) } }
     }
 
     fun resetMatch() {
+        matchId++
+        rewarded = false
         p1Team = emptyList()
         audTeam = emptyList()
         p2Team = emptyList()
@@ -142,12 +150,16 @@ private fun AnimeThroneApp() {
     fun triggerBattleJudgment() {
         if (judging) return
         judging = true
+        val id = matchId
         rivalLine = "جاري تحليل المعركة وإعلان الفائز..."
         scope.launch {
             val v = GeminiRivalEngine.judgeBattle(settings, p1Team, p2Team, audTeam)
+            if (id != matchId) return@launch
             verdict = v
             judging = false
             val won = v.winnerLabel == settings.p1Name
+            if (rewarded) return@launch
+            rewarded = true
             val updatedSet = settings.copy(
                 matchesPlayed = settings.matchesPlayed + 1,
                 wins = settings.wins + if (won) 1 else 0,
@@ -169,12 +181,14 @@ private fun AnimeThroneApp() {
     }
 
     fun pickCard(index: Int, autoAi: Boolean = false) {
-        if (busyPick || isDraftComplete() || index !in deck.indices) return
+        if ((busyPick && !autoAi) || isDraftComplete() || index !in deck.indices) return
         busyPick = true
         val chosen = deck[index]
         revealedIdx = index
+        val id = matchId
         scope.launch {
-            delay(if (autoAi) 420L else 520L)
+            delay(300L)
+            if (id != matchId) return@launch
             when (turn) {
                 TeamSide.PLAYER_1 -> p1Team = p1Team + chosen
                 TeamSide.AUDIENCE -> audTeam = audTeam + chosen
@@ -182,9 +196,13 @@ private fun AnimeThroneApp() {
             }
 
             if (settings.vsAi) {
-                val reaction = GeminiRivalEngine.rivalReaction(settings, chosen, isPlayerPick = (turn == TeamSide.PLAYER_1))
-                rivalLine = reaction
-                chatHistory = (chatHistory + RivalChatMsg(settings.p2Name, reaction, true)).takeLast(14)
+                val mine = turn == TeamSide.PLAYER_1
+                scope.launch {
+                    val reaction = GeminiRivalEngine.rivalReaction(settings, chosen, mine)
+                    if (id != matchId) return@launch
+                    if (!judging && verdict == null) rivalLine = reaction
+                    chatHistory = (chatHistory + RivalChatMsg(settings.p2Name, reaction, true)).takeLast(14)
+                }
             }
 
             if (isDraftComplete()) {
@@ -209,12 +227,14 @@ private fun AnimeThroneApp() {
             }
             turn = nt
             dealNewDeck()
-            busyPick = false
+            busyPick = settings.vsAi && turn == TeamSide.PLAYER_2
 
             // If AI turn, let Gemini Rival automatically draft!
             if (settings.vsAi && turn == TeamSide.PLAYER_2 && !isDraftComplete()) {
-                delay(550L)
-                val bestIdx = deck.indices.maxByOrNull { deck[it].power } ?: 0
+                delay(350L)
+                if (id != matchId) return@launch
+                val smart = settings.difficulty == 2 || (settings.difficulty == 1 && Math.random() < 0.5)
+                val bestIdx = (if (smart) deck.indices.maxByOrNull { deck[it].power } else deck.indices.randomOrNull()) ?: 0
                 pickCard(bestIdx, autoAi = true)
             }
         }
@@ -344,7 +364,7 @@ private fun AnimeThroneApp() {
                     Text(if (loadingPool) "جاري تحميل الشخصيات..." else turnLabel, color = turnColor, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    if (!twistUsed && p1Team.isNotEmpty() && p2Team.isNotEmpty() && !isDraftComplete()) {
+                    if (!busyPick && !twistUsed && p1Team.isNotEmpty() && p2Team.isNotEmpty() && !isDraftComplete()) {
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(99.dp))
@@ -400,6 +420,10 @@ private fun AnimeThroneApp() {
                 }
             }
 
+            OutlinedButton(onClick = { showAnimeDialog = true }, modifier = Modifier.fillMaxWidth().height(36.dp)) {
+                Text(if (loadingAnime) "جاري تحميل الأنمي..." else "🎴 الأنمي: $animeLabel · تغيير", color = ChampagneGold, fontSize = 11.sp)
+            }
+
             // 4 Luxury Mystery Cards Row
             Row(
                 modifier = Modifier.fillMaxWidth().height(152.dp),
@@ -424,7 +448,7 @@ private fun AnimeThroneApp() {
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color(0xFF0A0D14))
                             .border(if (isBest) 2.2.dp else 1.1.dp, if (isRevealed || isBest) ChampagneGold else rim.copy(0.75f), RoundedCornerShape(14.dp))
-                            .clickable(enabled = ch != null && !busyPick && !isDraftComplete()) { pickCard(i) },
+                            .clickable(enabled = ch != null && !loadingAnime && !busyPick && !isDraftComplete()) { pickCard(i) },
                         contentAlignment = Alignment.Center
                     ) {
                         if (isRevealed && ch != null) {
@@ -491,6 +515,7 @@ private fun AnimeThroneApp() {
                 TeamPanel(
                     title = settings.p1Name,
                     team = p1Team,
+                    score = if (p1Team.isEmpty()) 0 else teamScore(p1Team, settings.captainBoost) + settings.ownerBonusPercent * 4,
                     maxSlots = settings.slotsPerTeam,
                     accent = SapphireTeam,
                     modifier = Modifier.weight(1f).fillMaxHeight()
@@ -499,6 +524,7 @@ private fun AnimeThroneApp() {
                     TeamPanel(
                         title = settings.audienceName,
                         team = audTeam,
+                    score = if (audTeam.isEmpty()) 0 else teamScore(audTeam, settings.captainBoost),
                         maxSlots = settings.slotsPerTeam,
                         accent = PlatinumTeam,
                         modifier = Modifier.weight(1f).fillMaxHeight()
@@ -507,6 +533,7 @@ private fun AnimeThroneApp() {
                 TeamPanel(
                     title = settings.p2Name,
                     team = p2Team,
+                    score = if (p2Team.isEmpty()) 0 else teamScore(p2Team, settings.captainBoost),
                     maxSlots = settings.slotsPerTeam,
                     accent = RubyTeam,
                     modifier = Modifier.weight(1f).fillMaxHeight()
@@ -520,6 +547,7 @@ private fun AnimeThroneApp() {
                     containerColor = if (isDraftComplete()) ChampagneGold else Color(0xFF1F2633),
                     contentColor = if (isDraftComplete()) Color(0xFF14110B) else Color.White
                 ),
+                enabled = !loadingAnime,
                 onClick = {
                     if (isDraftComplete()) triggerBattleJudgment()
                     else {
@@ -539,6 +567,30 @@ private fun AnimeThroneApp() {
                 )
             }
         }
+    }
+
+    if (showAnimeDialog) {
+        AnimePickerDialog(
+            difficulty = settings.difficulty,
+            onDifficulty = { saveSettings(settings.copy(difficulty = it)) },
+            onPick = { label, query ->
+                showAnimeDialog = false
+                loadingAnime = true
+                matchId++
+                busyPick = false
+                scope.launch {
+                    val n = if (query == null) { AniListRepository.useRandom(); -1 } else AniListRepository.useAnime(query)
+                    loadingAnime = false
+                    if (n == 0) Toast.makeText(ctx, "تعذّر تحميل هذا الأنمي، تأكد من الاسم والإنترنت", Toast.LENGTH_LONG).show()
+                    else {
+                        animeLabel = label
+                        if (n in 1..20) saveSettings(settings.copy(slotsPerTeam = 3))
+                    }
+                    resetMatch()
+                }
+            },
+            onDismiss = { showAnimeDialog = false }
+        )
     }
 
     if (showOwnerRoom) {
@@ -617,6 +669,7 @@ private fun TeamPanel(
     team: List<AnimeCharacter>,
     maxSlots: Int,
     accent: Color,
+    score: Int,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -670,9 +723,8 @@ private fun TeamPanel(
                 }
             }
         }
-        val capBonus = if (team.isNotEmpty()) (team.maxOf { it.power } * 0.5).toInt() else 0
         Text(
-            "⚡ ${team.sumOf { it.power } + capBonus}",
+            "⚡ $score",
             color = accent,
             fontSize = 9.5.sp,
             fontWeight = FontWeight.ExtraBold,

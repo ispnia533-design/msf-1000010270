@@ -128,17 +128,17 @@ object GeminiRivalEngine {
         p2Team: List<AnimeCharacter>,
         audTeam: List<AnimeCharacter>
     ): BattleVerdict {
-        val p1Base = teamTotalPower(p1Team, settings.captainBoost).coerceAtLeast(1) + (settings.ownerBonusPercent * 4)
-        val p2Base = teamTotalPower(p2Team, settings.captainBoost).coerceAtLeast(1)
-        val audBase = if (settings.audienceEnabled && audTeam.isNotEmpty()) teamTotalPower(audTeam, settings.captainBoost) else 0
+        val p1Base = teamScore(p1Team, settings.captainBoost).coerceAtLeast(1) + (settings.ownerBonusPercent * 4)
+        val p2Base = teamScore(p2Team, settings.captainBoost).coerceAtLeast(1)
+        val audBase = if (settings.audienceEnabled && audTeam.isNotEmpty()) teamScore(audTeam, settings.captainBoost) else 0
         val total = (p1Base + p2Base + audBase).coerceAtLeast(1)
         val p1Pct = ((p1Base * 100.0) / total).toInt().coerceIn(5, 95)
         val audPct = if (audBase > 0) ((audBase * 100.0) / total).toInt().coerceIn(5, 90) else 0
         val p2Pct = (100 - p1Pct - audPct).coerceAtLeast(5)
 
         val winnerLabel = when {
-            p1Pct >= p2Pct && p1Pct >= audPct -> settings.p1Name
-            audPct > p1Pct && audPct >= p2Pct -> settings.audienceName
+            p1Base >= p2Base && p1Base >= audBase -> settings.p1Name
+            audBase > p1Base && audBase >= p2Base -> settings.audienceName
             else -> settings.p2Name
         }
         val mvp = (p1Team + p2Team + audTeam).maxByOrNull { it.power }?.name ?: "غير محدد"

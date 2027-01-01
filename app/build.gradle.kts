@@ -11,8 +11,8 @@ android {
         applicationId = "com.abdelhak.animethrone"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.1.0-royal"
+        versionCode = 4
+        versionName = "1.2.0"
         vectorDrawables { useSupportLibrary = true }
     }
 
